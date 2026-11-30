@@ -37,6 +37,7 @@ TRACKED_ARGUMENTS = (
     "micro_batch",
     "global_batch",
     "tokens_per_parameter",
+    "train_tokens",
     "seed",
     "max_steps",
     "warmup_fraction",

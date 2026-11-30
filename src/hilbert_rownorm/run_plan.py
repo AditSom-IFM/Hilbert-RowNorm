@@ -53,8 +53,13 @@ def validate_arguments(args: argparse.Namespace, world_size: int) -> None:
         raise ValueError("global_batch must be positive")
     if args.micro_batch < 1 or args.global_batch % (world_size * args.micro_batch):
         raise ValueError("world_size * micro_batch must divide global_batch")
-    if args.tokens_per_parameter < 1:
+    train_tokens = getattr(args, "train_tokens", None)
+    if (args.tokens_per_parameter is None) == (train_tokens is None):
+        raise ValueError("set exactly one of tokens_per_parameter and train_tokens")
+    if train_tokens is None and args.tokens_per_parameter < 1:
         raise ValueError("tokens_per_parameter must be positive")
+    if train_tokens is not None and train_tokens < 1:
+        raise ValueError("train_tokens must be positive")
     if not 0 <= args.warmup_fraction < 1:
         raise ValueError("warmup_fraction must be in [0, 1)")
     if not 0 <= args.min_lr_ratio <= 1:
@@ -119,7 +124,12 @@ def build_run_plan(
 
     accumulation_steps = args.global_batch // (world_size * args.micro_batch)
     tokens_per_step = args.global_batch * config.max_seq_len
-    target_tokens = config.parameter_count * args.tokens_per_parameter
+    train_tokens = getattr(args, "train_tokens", None)
+    target_tokens = (
+        train_tokens
+        if train_tokens is not None
+        else config.parameter_count * args.tokens_per_parameter
+    )
     schedule_steps = target_tokens // tokens_per_step
     if schedule_steps < 1:
         raise ValueError("the token budget must contain at least one optimizer update")

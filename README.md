@@ -159,7 +159,9 @@ are recorded in `config.json` and W&B.
   it with the sum of both roles' gradients, the recipe drops its separate
   input-embedding AdamW group, and the `--lm-head-*` overrides apply to the
   shared matrix. The parameter count, and so the token budget for a given
-  `--tokens-per-parameter`, counts the shared matrix once.
+  `--tokens-per-parameter`, counts the shared matrix once; pass
+  `--train-tokens N` in place of `--tokens-per-parameter` to train on exactly
+  `N` tokens, for example the budget of an untied run.
 
 ## Local diagnostics and numerical conventions
 

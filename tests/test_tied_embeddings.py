@@ -145,3 +145,41 @@ def test_state_dict_round_trip_keeps_the_matrix_shared() -> None:
 
     assert target.lm_head.weight is target.embed.weight
     torch.testing.assert_close(target.embed.weight, source.embed.weight)
+
+
+def test_train_tokens_matches_the_untied_380m_budget_exactly() -> None:
+    from argparse import Namespace
+
+    from hilbert_rownorm.run_plan import build_run_plan, validate_arguments
+
+    untied = model_preset("380m")
+    tied = ModelConfig(dim=untied.dim, tie_embeddings=True, qk_norm=False)
+    common = dict(
+        global_batch=256, micro_batch=16, warmup_fraction=0.1, min_lr_ratio=0.1,
+        max_gradient_norm=1.0, eval_tokens=8, max_steps=None, optimizer="muon",
+        lm_head_optimizer="rownorm",
+    )
+    reference = build_run_plan(Namespace(**common, tokens_per_parameter=20), untied, 8)
+    args = Namespace(**common, tokens_per_parameter=None, train_tokens=reference.target_tokens)
+    validate_arguments(args, 8)
+    plan = build_run_plan(args, tied, 8)
+
+    assert plan.run_steps == reference.run_steps == 14_464
+    assert plan.target_tokens == reference.target_tokens
+
+
+def test_token_budget_needs_exactly_one_source() -> None:
+    required = [
+        "--model", "380m", "--optimizer", "muon", "--lm-head-optimizer", "rownorm",
+        "--data", "d", "--output", "o", "--micro-batch", "1", "--global-batch", "1",
+        "--seed", "0", "--warmup-fraction", "0.1", "--min-lr-ratio", "0.1",
+        "--max-gradient-norm", "1", "--log-every", "1", "--eval-every", "1",
+        "--eval-tokens", "1", "--save-every", "0",
+    ]
+    parser = build_parser()
+    with pytest.raises(SystemExit):
+        parser.parse_args(required)
+    with pytest.raises(SystemExit):
+        parser.parse_args([*required, "--tokens-per-parameter", "20", "--train-tokens", "5"])
+    args = parser.parse_args([*required, "--train-tokens", "7583301632"])
+    assert (args.tokens_per_parameter, args.train_tokens) == (None, 7_583_301_632)

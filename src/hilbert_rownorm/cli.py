@@ -58,7 +58,14 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--micro-batch", type=int, required=True)
     parser.add_argument("--global-batch", type=int, required=True)
-    parser.add_argument("--tokens-per-parameter", type=int, required=True)
+    budget = parser.add_mutually_exclusive_group(required=True)
+    budget.add_argument("--tokens-per-parameter", type=int)
+    budget.add_argument(
+        "--train-tokens",
+        type=int,
+        help="train on exactly this many tokens instead of a tokens-per-parameter budget, "
+        "e.g. to match an untied run with a tied model",
+    )
     parser.add_argument("--seed", type=int, required=True)
     parser.add_argument(
         "--max-steps",
