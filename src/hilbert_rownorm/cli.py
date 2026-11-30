@@ -29,6 +29,12 @@ def build_parser() -> argparse.ArgumentParser:
     sweep.add_argument("--lm-head-betas", type=float, nargs=2, metavar=("BETA1", "BETA2"))
     sweep.add_argument("--lm-head-beta", type=float, help="RowNorm EMA coefficient")
     sweep.add_argument("--lm-head-weight-decay", type=float)
+    parser.add_argument(
+        "--tie-embeddings",
+        action="store_true",
+        help="share one matrix between the input embedding and the LM head; "
+        "the LM-head optimizer trains it",
+    )
     attention = parser.add_argument_group("attention")
     attention.add_argument(
         "--no-qk-norm", action="store_true", help="remove the per-head query/key RMSNorm"

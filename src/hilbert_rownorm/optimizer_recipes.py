@@ -156,13 +156,17 @@ def resolve_optimizer_recipe(
     attention_qk: str = "muon",
     attention_qk_overrides: Mapping[str, Any] | None = None,
     qk_norm: bool = True,
+    tie_embeddings: bool = False,
 ) -> OptimizerRecipe:
     """Resolve a paper recipe or a supported AdamW-backbone comparison.
 
     ``head_overrides`` replaces LM-head values for hyperparameter sweeps. Any
     override, like ``attention_qk="compositional"`` (which moves query/key
     pairs from Muon to Compositional Muon) or ``qk_norm=False`` (which
-    removes the paper's query/key RMSNorm), turns the identifier family into
+    removes the paper's query/key RMSNorm), or ``tie_embeddings=True`` (which
+    shares one matrix between the input embedding and the LM head and drops the
+    input-embedding group, so the LM-head optimizer trains both roles), turns the
+    identifier family into
     ``sweep``, so paper identifiers
     always denote the exact paper configuration; the resolved values are
     recorded in the run configuration.
@@ -231,6 +235,10 @@ def resolve_optimizer_recipe(
         config["attention_qk"] = qk_config
         family = "sweep"
     if not qk_norm:
+        family = "sweep"
+    if tie_embeddings:
+        groups = config["groups"] if backbone == "adamw" else config["auxiliary_adamw"]["groups"]
+        del groups["input_embedding"]
         family = "sweep"
     return OptimizerRecipe(
         identifier=f"{family}:{model_name}:{backbone}:{head}", config=config

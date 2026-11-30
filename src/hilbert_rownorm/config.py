@@ -27,6 +27,7 @@ class ModelConfig:
     rms_norm_eps: float = 1e-6
     initializer_std: float = 0.02
     qk_norm: bool = True
+    tie_embeddings: bool = False
 
     def __post_init__(self) -> None:
         sizes = (
@@ -47,6 +48,8 @@ class ModelConfig:
             raise ValueError("initializer_std must be finite and positive")
         if not isinstance(self.qk_norm, bool):
             raise TypeError("qk_norm must be a bool")
+        if not isinstance(self.tie_embeddings, bool):
+            raise TypeError("tie_embeddings must be a bool")
 
     @property
     def n_heads(self) -> int:
@@ -59,7 +62,8 @@ class ModelConfig:
     @property
     def parameter_count(self) -> int:
         block = (4 + 3 * self.mlp_expansion) * self.dim**2
-        return self.n_layers * block + 2 * self.vocab_size * self.dim
+        embeddings = 1 if self.tie_embeddings else 2
+        return self.n_layers * block + embeddings * self.vocab_size * self.dim
 
 
 def model_preset(name: str) -> ModelConfig:

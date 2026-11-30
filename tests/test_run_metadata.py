@@ -34,6 +34,7 @@ def test_run_config_records_the_retained_geometry_controls(tmp_path: Path) -> No
         lm_head_betas=[0.8, 0.95],
         lm_head_beta=None,
         lm_head_weight_decay=0.0,
+        tie_embeddings=False,
         no_qk_norm=True,
         attention_qk_optimizer="muon",
         qk_lr=None,
@@ -107,6 +108,7 @@ def test_run_config_records_the_retained_geometry_controls(tmp_path: Path) -> No
         "lm_head_betas": [0.8, 0.95],
         "lm_head_beta": None,
         "lm_head_weight_decay": 0.0,
+        "tie_embeddings": False,
         "no_qk_norm": True,
         "attention_qk_optimizer": "muon",
         "qk_lr": None,
@@ -148,6 +150,7 @@ def test_run_config_records_the_retained_geometry_controls(tmp_path: Path) -> No
             "rms_norm_eps": 1e-6,
             "initializer_std": 0.02,
             "qk_norm": True,
+            "tie_embeddings": False,
         },
         "parameter_count": config.parameter_count,
         "optimizer_groups": [

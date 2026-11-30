@@ -23,6 +23,7 @@ TRACKED_ARGUMENTS = (
     "lm_head_betas",
     "lm_head_beta",
     "lm_head_weight_decay",
+    "tie_embeddings",
     "no_qk_norm",
     "attention_qk_optimizer",
     "qk_lr",

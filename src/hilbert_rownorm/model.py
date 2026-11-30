@@ -122,6 +122,10 @@ class TransformerLM(nn.Module):
         )
         self.out_norm = FixedRMSNorm(config.dim, config.rms_norm_eps)
         self.lm_head = nn.Linear(config.dim, config.vocab_size, bias=False, **factory)
+        if config.tie_embeddings:
+            # One matrix is both the input embedding and the LM head; the
+            # LM-head optimizer owns it.
+            self.lm_head.weight = self.embed.weight
         self.reset_parameters()
 
     def reset_parameters(self) -> None:

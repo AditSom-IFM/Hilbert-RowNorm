@@ -211,6 +211,8 @@ def prepare_run(
     config = model_preset(args.model)
     if getattr(args, "no_qk_norm", False):
         config = replace(config, qk_norm=False)
+    if getattr(args, "tie_embeddings", False):
+        config = replace(config, tie_embeddings=True)
     plan = build_run_plan(args, config, world_size)
     checkpoint, complete = prepare_output_directory(
         args.output, rank, world_size, device, resume=getattr(args, "resume", False)
@@ -231,6 +233,7 @@ def prepare_run(
         attention_qk=getattr(args, "attention_qk_optimizer", "muon"),
         attention_qk_overrides=attention_qk_overrides(args),
         qk_norm=not getattr(args, "no_qk_norm", False),
+        tie_embeddings=getattr(args, "tie_embeddings", False),
     )
     optimizers = build_optimizers(model, args.optimizer, optimizer_recipe.config)
     head_geometry = HeadGeometry(

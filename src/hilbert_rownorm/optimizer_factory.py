@@ -24,17 +24,31 @@ def _name(name: str) -> str:
 
 
 def _split_parameters(model: nn.Module) -> tuple[tuple[nn.Parameter, ...], ...]:
+    """Return (hidden, input embedding, LM head) parameters.
+
+    With tied embeddings the shared matrix belongs to the LM head, and the
+    input-embedding role is empty.
+    """
+
     try:
         hidden = tuple(model.hidden_parameters())  # type: ignore[attr-defined]
-        groups = (hidden, (model.embed.weight,), (model.lm_head.weight,))  # type: ignore[attr-defined]
+        embedding = model.embed.weight  # type: ignore[attr-defined]
+        head = model.lm_head.weight  # type: ignore[attr-defined]
     except AttributeError as error:
         raise TypeError("model must expose hidden_parameters(), embed, and lm_head") from error
+    tied = embedding is head and bool(
+        getattr(getattr(model, "config", None), "tie_embeddings", False)
+    )
+    groups = (hidden, () if tied else (embedding,), (head,))
 
     trainable = tuple(parameter for parameter in model.parameters() if parameter.requires_grad)
     role_ids = [id(parameter) for group in groups for parameter in group]
     trainable_ids = [id(parameter) for parameter in trainable]
     if len(role_ids) != len(set(role_ids)):
-        raise ValueError("optimizer parameter roles overlap (is the LM head tied?)")
+        raise ValueError(
+            "optimizer parameter roles overlap (tie the LM head through "
+            "ModelConfig.tie_embeddings)"
+        )
     if set(role_ids) != set(trainable_ids):
         raise ValueError("optimizer parameter roles must cover every trainable parameter")
     return groups
@@ -206,13 +220,16 @@ def build_optimizers(
         if not isinstance(groups_config, Mapping):
             raise ValueError("AdamW groups must be a mapping")
         _require_keys(
-            groups_config, {"backbone", "input_embedding", "lm_head"}, "AdamW groups"
+            groups_config,
+            {"backbone", "lm_head"} | ({"input_embedding"} if embedding else set()),
+            "AdamW groups",
         )
         betas = _betas(config["betas"], "betas")
-        groups = [
-            _adamw_group("backbone", hidden, groups_config["backbone"]),
-            _adamw_group("input_embedding", embedding, groups_config["input_embedding"]),
-        ]
+        groups = [_adamw_group("backbone", hidden, groups_config["backbone"])]
+        if embedding:
+            groups.append(
+                _adamw_group("input_embedding", embedding, groups_config["input_embedding"])
+            )
         optimizers: list[Optimizer] = [
             AdamW(groups, betas=betas),
             _head_optimizer(head, groups_config["lm_head"], betas, "lm_head"),
@@ -263,15 +280,25 @@ def build_optimizers(
             raise ValueError("Muon auxiliary AdamW groups must be a mapping")
         _require_keys(
             groups_config,
-            {"input_embedding", "lm_head"},
+            {"lm_head"} | ({"input_embedding"} if embedding else set()),
             "Muon auxiliary AdamW groups",
         )
         betas = _betas(auxiliary["betas"], "auxiliary_adamw.betas")
-        groups = [_adamw_group("input_embedding", embedding, groups_config["input_embedding"])]
+        # A tied model has no separate input embedding, hence no AdamW group.
+        embedding_optimizers: list[Optimizer] = (
+            [
+                AdamW(
+                    [_adamw_group("input_embedding", embedding, groups_config["input_embedding"])],
+                    betas=betas,
+                )
+            ]
+            if embedding
+            else []
+        )
         optimizers = [
             muon,
             *attention_optimizers,
-            AdamW(groups, betas=betas),
+            *embedding_optimizers,
             _head_optimizer(
                 head,
                 groups_config["lm_head"],

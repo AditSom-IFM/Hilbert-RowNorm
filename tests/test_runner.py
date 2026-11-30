@@ -197,6 +197,7 @@ def test_prepare_run_preserves_deterministic_construction_order(
             "attention_qk": "muon",
             "attention_qk_overrides": {},
             "qk_norm": True,
+            "tie_embeddings": False,
         },
     )
     assert events[6] == ("optimizers", base_model, "adamw", optimizer_config)

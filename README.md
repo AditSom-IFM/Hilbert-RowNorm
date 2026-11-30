@@ -130,7 +130,7 @@ recipe is inferred.
 ## Sweeps and Compositional Muon (beyond the paper)
 
 These overrides support experiments beyond the paper matrix. Any of them, and
-`--no-qk-norm`, changes the recipe identifier family to `sweep`, so paper
+`--no-qk-norm` or `--tie-embeddings`, changes the recipe identifier family to `sweep`, so paper
 identifiers always denote the exact paper configuration; the resolved values
 are recorded in `config.json` and W&B.
 
@@ -154,6 +154,12 @@ are recorded in `config.json` and W&B.
   separate Muon group; with `compositional`, they replace the values
   Compositional Muon otherwise inherits from the backbone. Every other matrix
   keeps the backbone recipe.
+- `--tie-embeddings` shares one matrix between the input embedding and the LM
+  head. The LM-head optimizer (`--lm-head-optimizer adamw` or `rownorm`) trains
+  it with the sum of both roles' gradients, the recipe drops its separate
+  input-embedding AdamW group, and the `--lm-head-*` overrides apply to the
+  shared matrix. The parameter count, and so the token budget for a given
+  `--tokens-per-parameter`, counts the shared matrix once.
 
 ## Local diagnostics and numerical conventions
 

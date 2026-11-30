@@ -40,8 +40,15 @@ MUON_QK_SWEEP = [
         ("rownorm", []),
         ("rownorm", COMPOSITIONAL_SWEEP),
         ("rownorm", MUON_QK_SWEEP),
+        ("rownorm", ["--tie-embeddings"]),
     ],
-    ids=["adamw", "rownorm", "rownorm-compositional-sweep", "rownorm-muon-qk-sweep"],
+    ids=[
+        "adamw",
+        "rownorm",
+        "rownorm-compositional-sweep",
+        "rownorm-muon-qk-sweep",
+        "rownorm-tied-embeddings",
+    ],
 )
 def test_real_cpu_run_writes_three_curves_without_wandb(tmp_path, monkeypatch, head, extra):
     # Only shrink the architecture; retain the actual selected optimizer recipe.
@@ -135,7 +142,12 @@ def test_real_cpu_run_writes_three_curves_without_wandb(tmp_path, monkeypatch, h
     assert metadata["precision_details"]["autocast"] is None
     assert not (output / "wandb").exists()
     roles = [group["role"] for group in metadata["optimizer_groups"]]
-    if extra:
+    if "--tie-embeddings" in extra:
+        assert metadata["model_config"]["tie_embeddings"] is True
+        assert metadata["parameter_count"] == config.parameter_count - 31 * 16
+        assert roles == ["backbone", "lm_head"]
+        assert metadata["optimizer_recipe_id"] == "sweep:190m:muon:rownorm"
+    elif extra:
         assert metadata["model_config"]["qk_norm"] is False
         assert roles == ["backbone", "attention_qk", "input_embedding", "lm_head"]
         assert metadata["optimizer_recipe_id"] == "sweep:190m:muon:rownorm"
