@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 import math
+from collections.abc import Mapping
 from typing import Any
 
 from .hilbert_diagnostics import HilbertStepRms
 from .training_metrics import TrainingIntervalMetrics
+
+PERPLEXITY_LOG_CAP = 700.0
 
 
 def add_training_metrics(
@@ -24,7 +27,9 @@ def add_training_metrics(
     record.update(
         {
             "train/loss": metrics.loss,
-            "train/perplexity": math.exp(metrics.loss),
+            # A sigmoid-head loss is summed BCE and can exceed exp's float range
+            # (about V*log 2 at a zero bias init), so perplexity is capped at e**700.
+            "train/perplexity": math.exp(min(metrics.loss, PERPLEXITY_LOG_CAP)),
             "train/grad_norm": metrics.grad_norm,
             "train/grad_norm_max": metrics.grad_norm_max,
             "train/clipped_fraction": metrics.clipped_fraction,
@@ -47,8 +52,13 @@ def add_validation_metrics(
     tokens: int,
     seconds: float,
     hilbert: HilbertStepRms | None,
+    extra: Mapping[str, float] | None = None,
 ) -> None:
-    """Append validation loss and the optional Hilbert RMS."""
+    """Append validation loss, the optional Hilbert RMS, and extra metrics.
+
+    ``extra`` holds optional-feature metrics keyed without the ``validation/``
+    prefix, such as ``sigmoid_head/bce_loss`` or ``attention_gate/mean``.
+    """
 
     record.update(
         {
@@ -66,6 +76,8 @@ def add_validation_metrics(
                 "validation/hilbert_step/tokens": hilbert.tokens,
             }
         )
+    for name, value in (extra or {}).items():
+        record[f"validation/{name}"] = value
 
 
 def add_head_diameter(record: dict[str, Any], diameter: float) -> None:

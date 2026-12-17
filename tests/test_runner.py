@@ -198,6 +198,13 @@ def test_prepare_run_preserves_deterministic_construction_order(
             "attention_qk_overrides": {},
             "qk_norm": True,
             "tie_embeddings": False,
+            "attn_gate": False,
+            "mlp_activation": "silu",
+            "sigmoid_head": False,
+            "head_bias_lr": None,
+            "lm_head_rownorm_centering": "none",
+            "gate_matrices": None,
+            "gate_options": {},
         },
     )
     assert events[6] == ("optimizers", base_model, "adamw", optimizer_config)
@@ -431,6 +438,7 @@ def test_final_update_collects_all_retained_outputs(
             "device": torch.device("cpu"),
             "autocast_dtype": None,
             "gradient_clipping": True,
+            "sigmoid_head": False,
         }
         events.append("train_step")
         return torch.tensor(2.0), torch.tensor(3.0)
@@ -443,8 +451,10 @@ def test_final_update_collects_all_retained_outputs(
         assert values == (3, torch.device("cpu"), None)
         assert kwargs["head_step"] is head_step
         assert kwargs["hilbert_probe_tokens"] == 8
+        assert kwargs["sigmoid_head"] is False
+        assert kwargs["gate_kinds"] == ()
         events.append("evaluate")
-        return 4.0, "hilbert-rms"
+        return 4.0, "hilbert-rms", {}
 
     monkeypatch.setattr(runner, "evaluate", evaluate)
     saved = tmp_path / "run" / "checkpoints" / "update-00000001.pt"
@@ -495,6 +505,7 @@ def test_final_update_collects_all_retained_outputs(
         "validation_loss": 4.0,
         "validation_hilbert": "hilbert-rms",
         "validation_seconds": 2.0,
+        "validation_extra": None,
     }
     checkpoint_report = events[-1]
     assert isinstance(checkpoint_report, tuple)

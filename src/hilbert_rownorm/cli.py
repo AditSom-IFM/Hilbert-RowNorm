@@ -35,9 +35,51 @@ def build_parser() -> argparse.ArgumentParser:
         help="share one matrix between the input embedding and the LM head; "
         "the LM-head optimizer trains it",
     )
+    head = parser.add_argument_group(
+        "LM head", "Opt-in LM-head variants; any of them marks the run as a sweep."
+    )
+    head.add_argument(
+        "--lm-head-rownorm-centering",
+        choices=("none", "projected"),
+        default="none",
+        help="RowNorm LM-head update: none is RN(M); projected is P RN(P M), where P "
+        "subtracts the mean row (requires --lm-head-optimizer rownorm)",
+    )
+    head.add_argument(
+        "--sigmoid-head",
+        action="store_true",
+        help="add a per-vocabulary logit bias and train with the summed binary "
+        "cross-entropy of independent sigmoids; validation/loss stays softmax "
+        "cross-entropy",
+    )
+    head.add_argument(
+        "--sigmoid-head-bias-init",
+        choices=("calibrated", "zero"),
+        default="calibrated",
+        help="initial bias: calibrated sets every entry to -log(vocab_size - 1), so the "
+        "total sigmoid mass starts at one; zero sets it to zero",
+    )
+    head.add_argument(
+        "--head-bias-lr",
+        type=float,
+        help="AdamW learning rate of the sigmoid-head bias (default: the recipe's "
+        "input-embedding AdamW rate, or 4e-3 without one)",
+    )
+    parser.add_argument(
+        "--mlp-activation",
+        choices=("silu", "sigmoid"),
+        default="silu",
+        help="MLP gate activation: silu (SwiGLU) or sigmoid (GLU)",
+    )
     attention = parser.add_argument_group("attention")
     attention.add_argument(
         "--no-qk-norm", action="store_true", help="remove the per-head query/key RMSNorm"
+    )
+    attention.add_argument(
+        "--attn-gate",
+        action="store_true",
+        help="multiply each attention output channel by a sigmoid gate computed from "
+        "the attention input before the output projection",
     )
     attention.add_argument(
         "--attention-qk-optimizer", choices=("muon", "compositional"), default="muon"
@@ -51,6 +93,27 @@ def build_parser() -> argparse.ArgumentParser:
     attention.add_argument("--qk-weight-decay", type=float, help="query/key weight decay")
     attention.add_argument("--cm-mp", type=float, help="Compositional Muon LR multiplier")
     attention.add_argument("--cm-whitening", choices=("isotropic", "full"))
+    gates = parser.add_argument_group(
+        "sigmoid-gate optimizer",
+        "Move gate matrices out of Muon into their own 'gate' optimizer group "
+        "(requires --optimizer muon); marks the run as a sweep.",
+    )
+    gates.add_argument(
+        "--gate-matrices",
+        choices=("attention", "mlp"),
+        help="attention: every attention output gate (requires --attn-gate); "
+        "mlp: every MLP gate projection",
+    )
+    gates.add_argument(
+        "--gate-optimizer",
+        choices=("rownorm", "adamw"),
+        help="row-normalized EMA (default) or AdamW with the recipe's AdamW betas and eps",
+    )
+    gates.add_argument("--gate-lr", type=float, help="gate learning rate (required)")
+    gates.add_argument("--gate-weight-decay", type=float, help="default: 0.0")
+    gates.add_argument(
+        "--gate-momentum", type=float, help="RowNorm EMA coefficient (default: 0.95)"
+    )
     parser.add_argument("--exact-head-diameter-every-log", action="store_true")
     parser.add_argument("--exact-head-diameter-block-rows", type=int, default=4_096)
     parser.add_argument("--hilbert-step-probe-tokens", type=int, default=0)

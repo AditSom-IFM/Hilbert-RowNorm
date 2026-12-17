@@ -14,6 +14,9 @@ MODEL_WIDTHS = {
     "640m": 1_024,
 }
 
+MLP_ACTIVATIONS = ("silu", "sigmoid")
+SIGMOID_HEAD_BIAS_INITS = ("calibrated", "zero")
+
 
 @dataclass(frozen=True)
 class ModelConfig:
@@ -28,6 +31,10 @@ class ModelConfig:
     initializer_std: float = 0.02
     qk_norm: bool = True
     tie_embeddings: bool = False
+    attn_gate: bool = False
+    mlp_activation: str = "silu"
+    sigmoid_head: bool = False
+    sigmoid_head_bias_init: str = "calibrated"
 
     def __post_init__(self) -> None:
         sizes = (
@@ -50,6 +57,21 @@ class ModelConfig:
             raise TypeError("qk_norm must be a bool")
         if not isinstance(self.tie_embeddings, bool):
             raise TypeError("tie_embeddings must be a bool")
+        if not isinstance(self.attn_gate, bool):
+            raise TypeError("attn_gate must be a bool")
+        if self.mlp_activation not in MLP_ACTIVATIONS:
+            raise ValueError(
+                f"mlp_activation must be one of {MLP_ACTIVATIONS}, got {self.mlp_activation!r}"
+            )
+        if not isinstance(self.sigmoid_head, bool):
+            raise TypeError("sigmoid_head must be a bool")
+        if self.sigmoid_head_bias_init not in SIGMOID_HEAD_BIAS_INITS:
+            raise ValueError(
+                f"sigmoid_head_bias_init must be one of {SIGMOID_HEAD_BIAS_INITS}, "
+                f"got {self.sigmoid_head_bias_init!r}"
+            )
+        if self.sigmoid_head and self.vocab_size < 2:
+            raise ValueError("a sigmoid LM head needs at least two vocabulary entries")
 
     @property
     def n_heads(self) -> int:
@@ -61,9 +83,23 @@ class ModelConfig:
 
     @property
     def parameter_count(self) -> int:
-        block = (4 + 3 * self.mlp_expansion) * self.dim**2
+        block = (4 + int(self.attn_gate) + 3 * self.mlp_expansion) * self.dim**2
         embeddings = 1 if self.tie_embeddings else 2
-        return self.n_layers * block + embeddings * self.vocab_size * self.dim
+        head_bias = self.vocab_size if self.sigmoid_head else 0
+        return self.n_layers * block + embeddings * self.vocab_size * self.dim + head_bias
+
+    @property
+    def sigmoid_head_bias_value(self) -> float:
+        """Initial value of every sigmoid-head bias entry.
+
+        ``calibrated`` makes each ``sigmoid(bias) = 1 / vocab_size``, so the
+        total sigmoid mass over the vocabulary is one while the head weights
+        are near zero.
+        """
+
+        if self.sigmoid_head_bias_init == "zero":
+            return 0.0
+        return -math.log(self.vocab_size - 1)
 
 
 def model_preset(name: str) -> ModelConfig:

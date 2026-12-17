@@ -262,12 +262,13 @@ def test_evaluate_returns_validation_loss_without_hilbert_probe() -> None:
             batches.targets.reshape(-1),
         )
 
-    loss, hilbert = evaluate(
+    loss, hilbert, extra = evaluate(
         model, batches, batches=1, device=torch.device("cpu"), autocast_dtype=None  # type: ignore[arg-type]
     )
 
     assert loss == pytest.approx(expected.item())
     assert hilbert is None
+    assert extra == {}
 
 
 def test_evaluate_measures_exact_hilbert_change_on_fixed_hidden_states() -> None:
@@ -282,7 +283,7 @@ def test_evaluate_measures_exact_hilbert_change_on_fixed_hidden_states() -> None
         changes = F.linear(selected, step)
         ranges = changes.max(dim=-1).values - changes.min(dim=-1).values
 
-    _, hilbert = evaluate(
+    _, hilbert, _ = evaluate(
         model,
         batches,
         batches=1,
@@ -340,7 +341,7 @@ def test_evaluate_partitions_the_fixed_panel_across_ranks(
     monkeypatch.setattr(training_module.dist, "get_rank", lambda: 2)
     monkeypatch.setattr(training_module.dist, "all_reduce", lambda value: None)
 
-    _, hilbert = evaluate(
+    _, hilbert, _ = evaluate(
         model,
         batches,
         batches=1,

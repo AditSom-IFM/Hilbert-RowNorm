@@ -199,6 +199,48 @@ def attention_qk_overrides(args: Namespace) -> dict[str, object]:
     return {key: value for key, value in values.items() if value is not None}
 
 
+def gate_options(args: Namespace) -> dict[str, object]:
+    """Collect gate optimizer values given on the command line."""
+
+    names = {
+        "algorithm": "gate_optimizer",
+        "lr": "gate_lr",
+        "weight_decay": "gate_weight_decay",
+        "beta": "gate_momentum",
+    }
+    values = {key: getattr(args, name, None) for key, name in names.items()}
+    return {key: value for key, value in values.items() if value is not None}
+
+
+def model_config(args: Namespace) -> ModelConfig:
+    """Apply the architecture flags to the selected model preset."""
+
+    config = model_preset(args.model)
+    if getattr(args, "no_qk_norm", False):
+        config = replace(config, qk_norm=False)
+    if getattr(args, "tie_embeddings", False):
+        config = replace(config, tie_embeddings=True)
+    if getattr(args, "attn_gate", False):
+        config = replace(config, attn_gate=True)
+    mlp_activation = getattr(args, "mlp_activation", "silu")
+    if mlp_activation != "silu":
+        config = replace(config, mlp_activation=mlp_activation)
+    if getattr(args, "sigmoid_head", False):
+        config = replace(
+            config,
+            sigmoid_head=True,
+            sigmoid_head_bias_init=getattr(args, "sigmoid_head_bias_init", "calibrated"),
+        )
+    return config
+
+
+def gate_kinds(config: ModelConfig) -> tuple[str, ...]:
+    """Sigmoid gates whose mean value validation reports."""
+
+    kinds = ("attention",) if config.attn_gate else ()
+    return kinds + (("mlp",) if config.mlp_activation == "sigmoid" else ())
+
+
 def prepare_run(
     args: Namespace,
     rank: int,
@@ -208,11 +250,7 @@ def prepare_run(
     """Build run resources in their original deterministic initialization order."""
 
     validate_arguments(args, world_size)
-    config = model_preset(args.model)
-    if getattr(args, "no_qk_norm", False):
-        config = replace(config, qk_norm=False)
-    if getattr(args, "tie_embeddings", False):
-        config = replace(config, tie_embeddings=True)
+    config = model_config(args)
     plan = build_run_plan(args, config, world_size)
     checkpoint, complete = prepare_output_directory(
         args.output, rank, world_size, device, resume=getattr(args, "resume", False)
@@ -234,6 +272,13 @@ def prepare_run(
         attention_qk_overrides=attention_qk_overrides(args),
         qk_norm=not getattr(args, "no_qk_norm", False),
         tie_embeddings=getattr(args, "tie_embeddings", False),
+        attn_gate=getattr(args, "attn_gate", False),
+        mlp_activation=getattr(args, "mlp_activation", "silu"),
+        sigmoid_head=getattr(args, "sigmoid_head", False),
+        head_bias_lr=getattr(args, "head_bias_lr", None),
+        lm_head_rownorm_centering=getattr(args, "lm_head_rownorm_centering", "none"),
+        gate_matrices=getattr(args, "gate_matrices", None),
+        gate_options=gate_options(args),
     )
     optimizers = build_optimizers(model, args.optimizer, optimizer_recipe.config)
     head_geometry = HeadGeometry(
@@ -433,6 +478,7 @@ def execute_updates(run: PreparedRun, tracker: Tracker) -> None:
             device=run.device,
             autocast_dtype=autocast_dtype,
             gradient_clipping=not args.no_gradient_clipping,
+            sigmoid_head=run.config.sigmoid_head,
         )
         tracker.add(loss, grad_norm)
         exact_diameter_due = run.head_geometry.exact_diameter_due(update)
@@ -441,14 +487,14 @@ def execute_updates(run: PreparedRun, tracker: Tracker) -> None:
         should_evaluate = args.eval_every > 0 and (
             update % args.eval_every == 0 or update == plan.run_steps
         )
-        val_loss = validation_hilbert = evaluation_seconds = None
+        val_loss = validation_hilbert = validation_extra = evaluation_seconds = None
         if should_evaluate:
             hilbert_probe_tokens = getattr(args, "hilbert_step_probe_tokens", 0)
             head_step = run.head_geometry.optimizer_step(
                 hilbert_probe_tokens > 0
             )
             then = time.perf_counter()
-            val_loss, validation_hilbert = evaluate(
+            val_loss, validation_hilbert, validation_extra = evaluate(
                 run.train_model,
                 run.val_loader,
                 run.val_batches,
@@ -456,6 +502,8 @@ def execute_updates(run: PreparedRun, tracker: Tracker) -> None:
                 autocast_dtype,
                 head_step=head_step,
                 hilbert_probe_tokens=hilbert_probe_tokens,
+                sigmoid_head=run.config.sigmoid_head,
+                gate_kinds=gate_kinds(run.config),
             )
             evaluation_seconds = time.perf_counter() - then
 
@@ -469,6 +517,7 @@ def execute_updates(run: PreparedRun, tracker: Tracker) -> None:
             validation_loss=val_loss,
             validation_hilbert=validation_hilbert,
             validation_seconds=evaluation_seconds,
+            validation_extra=validation_extra or None,
         )
 
         if args.save_every > 0 and (

@@ -46,6 +46,30 @@ VARIANTS = {
         "--qk-lr",
         "0.004",
     ],
+    "rownorm-centered-attention-gate-group": [
+        "--lm-head-optimizer",
+        "rownorm",
+        "--lm-head-rownorm-centering",
+        "projected",
+        "--attn-gate",
+        "--gate-matrices",
+        "attention",
+        "--gate-lr",
+        "0.004",
+    ],
+    "adamw-sigmoid-head-mlp-gate-group": [
+        "--lm-head-optimizer",
+        "adamw",
+        "--sigmoid-head",
+        "--mlp-activation",
+        "sigmoid",
+        "--gate-matrices",
+        "mlp",
+        "--gate-optimizer",
+        "adamw",
+        "--gate-lr",
+        "0.003",
+    ],
 }
 # Timing and memory fields differ between any two runs.
 VOLATILE_PREFIXES = ("performance/", "memory/", "validation/seconds")
@@ -197,11 +221,13 @@ def test_crash_and_resume_matches_an_uninterrupted_run(tmp_path: Path, tiny_mode
     assert [update for update, _ in list_checkpoints(resumed)] == [20, 18]
     resumed_records = records(resumed)
     resume_events = [record for record in resumed_records if "events/resume" in record]
+    # Opt-in architecture flags change the parameter count of the tiny model.
+    parameter_count = json.loads((resumed / "config.json").read_text())["parameter_count"]
     assert resume_events == [
         {
             "progress/update": 12,
             "progress/tokens": 12 * 4 * CONFIG.max_seq_len,
-            "progress/tpp": 12 * 4 * CONFIG.max_seq_len / CONFIG.parameter_count,
+            "progress/tpp": 12 * 4 * CONFIG.max_seq_len / parameter_count,
             "events/resume": 1,
         }
     ]

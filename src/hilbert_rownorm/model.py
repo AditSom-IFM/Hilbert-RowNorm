@@ -61,6 +61,13 @@ class Attention(nn.Module):
         self.k = nn.Linear(config.dim, config.dim, bias=False, **factory)
         self.v = nn.Linear(config.dim, config.dim, bias=False, **factory)
         self.out = nn.Linear(config.dim, config.dim, bias=False, **factory)
+        # Optional elementwise (per-head, per-channel) sigmoid output gate
+        # computed from the attention input (Qiu et al., 2025, "Gated Attention").
+        self.gate = (
+            nn.Linear(config.dim, config.dim, bias=False, **factory)
+            if config.attn_gate
+            else None
+        )
         self.qk_norm = config.qk_norm
         self.q_norm = FixedRMSNorm(config.head_dim, config.rms_norm_eps)
         self.k_norm = FixedRMSNorm(config.head_dim, config.rms_norm_eps)
@@ -75,7 +82,10 @@ class Attention(nn.Module):
         k = apply_rotary(k, cos, sin).transpose(1, 2)
         v = self.v(x).view(shape).transpose(1, 2)
         y = F.scaled_dot_product_attention(q, k, v, is_causal=True)
-        return self.out(y.transpose(1, 2).contiguous().view(batch, length, width))
+        y = y.transpose(1, 2).contiguous().view(batch, length, width)
+        if self.gate is not None:
+            y = y * torch.sigmoid(self.gate(x))
+        return self.out(y)
 
 
 class Block(nn.Module):
@@ -93,10 +103,14 @@ class Block(nn.Module):
         self.gate = nn.Linear(config.dim, config.mlp_dim, bias=False, **factory)
         self.up = nn.Linear(config.dim, config.mlp_dim, bias=False, **factory)
         self.down = nn.Linear(config.mlp_dim, config.dim, bias=False, **factory)
+        self.mlp_activation = config.mlp_activation
 
     def forward(self, x: Tensor, cos: Tensor, sin: Tensor) -> Tensor:
         x = x + self.attn(self.attn_norm(x), cos, sin)
         y = self.mlp_norm(x)
+        if self.mlp_activation == "sigmoid":
+            # GLU: a sigmoid gate in place of SwiGLU's SiLU.
+            return x + self.down(torch.sigmoid(self.gate(y)) * self.up(y))
         return x + self.down(F.silu(self.gate(y)) * self.up(y))
 
 
@@ -122,6 +136,13 @@ class TransformerLM(nn.Module):
         )
         self.out_norm = FixedRMSNorm(config.dim, config.rms_norm_eps)
         self.lm_head = nn.Linear(config.dim, config.vocab_size, bias=False, **factory)
+        # A sigmoid head adds a per-vocabulary bias to the logits; its own
+        # AdamW group trains it.
+        self.lm_head_bias = (
+            nn.Parameter(torch.empty(config.vocab_size, **factory))
+            if config.sigmoid_head
+            else None
+        )
         if config.tie_embeddings:
             # One matrix is both the input embedding and the LM head; the
             # LM-head optimizer owns it.
@@ -132,6 +153,11 @@ class TransformerLM(nn.Module):
         for module in self.modules():
             if isinstance(module, (nn.Linear, nn.Embedding)):
                 nn.init.normal_(module.weight, mean=0.0, std=self.config.initializer_std)
+        if self.lm_head_bias is not None:
+            # A constant fill draws no random numbers, so every weight matches
+            # the model without a sigmoid head.
+            with torch.no_grad():
+                self.lm_head_bias.fill_(self.config.sigmoid_head_bias_value)
 
     def forward_features(self, tokens: Tensor) -> Tensor:
         if tokens.ndim != 2 or tokens.shape[1] > self.config.max_seq_len:
@@ -152,6 +178,10 @@ class TransformerLM(nn.Module):
     ) -> Tensor | tuple[Tensor, Tensor]:
         hidden = self.out_norm(self.forward_features(tokens))
         logits = self.lm_head(hidden)
+        if self.lm_head_bias is not None:
+            # Add the bias in FP32: a BF16 copy of a bias near -log(vocab_size)
+            # would round away its small updates.
+            logits = logits.float() + self.lm_head_bias.float()
         return (logits, hidden) if return_hidden else logits
 
     def hidden_parameters(self) -> Iterator[nn.Parameter]:
@@ -164,6 +194,27 @@ class TransformerLM(nn.Module):
 
         for block in self.blocks:
             yield block.attn.q.weight, block.attn.k.weight
+
+    def gate_layers(self, kind: str) -> tuple[nn.Linear, ...]:
+        """Per-layer gate projections of one kind.
+
+        ``attention`` is every ``Attention.gate`` (requires ``attn_gate``);
+        ``mlp`` is every ``Block.gate``, the MLP gate projection (dim to
+        mlp_dim), which is a sigmoid gate with ``mlp_activation="sigmoid"``.
+        """
+
+        if kind == "attention":
+            if not self.config.attn_gate:
+                raise ValueError("attention gate matrices require ModelConfig.attn_gate")
+            return tuple(block.attn.gate for block in self.blocks)  # type: ignore[misc]
+        if kind == "mlp":
+            return tuple(block.gate for block in self.blocks)
+        raise ValueError(f"gate kind must be 'attention' or 'mlp', got {kind!r}")
+
+    def gate_matrices(self, kind: str) -> tuple[nn.Parameter, ...]:
+        """Per-layer gate weights of one kind, in ``nn.Linear`` (out, in) layout."""
+
+        return tuple(layer.weight for layer in self.gate_layers(kind))
 
     def num_parameters(self) -> int:
         return sum(parameter.numel() for parameter in self.parameters())

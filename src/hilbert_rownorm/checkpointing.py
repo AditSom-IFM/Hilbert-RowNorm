@@ -66,6 +66,29 @@ RESUMABLE_CHANGES = frozenset(
     }
 )
 
+# Settings added after checkpoints were first written, with the value that
+# reproduces the earlier arithmetic. A checkpoint whose fingerprint predates a
+# setting was written with this value, so it still resumes a run that keeps it.
+LATER_SETTINGS: dict[str, Any] = {
+    "lm_head_rownorm_centering": "none",
+    "sigmoid_head": False,
+    "sigmoid_head_bias_init": "calibrated",
+    "head_bias_lr": None,
+    "mlp_activation": "silu",
+    "attn_gate": False,
+    "gate_matrices": None,
+    "gate_optimizer": None,
+    "gate_lr": None,
+    "gate_weight_decay": None,
+    "gate_momentum": None,
+}
+LATER_MODEL_SETTINGS: dict[str, Any] = {
+    "attn_gate": False,
+    "mlp_activation": "silu",
+    "sigmoid_head": False,
+    "sigmoid_head_bias_init": "calibrated",
+}
+
 _LOGGER = logging.getLogger(__name__)
 
 
@@ -121,9 +144,36 @@ def resume_fingerprint(
     return _json_value(fingerprint)
 
 
-def fingerprint_differences(saved: Mapping[str, Any], current: Mapping[str, Any]) -> list[str]:
-    """Describe each setting whose saved and current values differ."""
+def _fill_later_settings(
+    saved: Mapping[str, Any], current: Mapping[str, Any], later: Mapping[str, Any]
+) -> dict[str, Any]:
+    filled = dict(saved)
+    for key, value in later.items():
+        if key in current and key not in saved:
+            filled[key] = value
+    return filled
 
+
+def _with_later_settings(saved: Mapping[str, Any], current: Mapping[str, Any]) -> dict[str, Any]:
+    """Give settings newer than a saved fingerprint their original values."""
+
+    filled = _fill_later_settings(saved, current, LATER_SETTINGS)
+    saved_model, current_model = saved.get("model_config"), current.get("model_config")
+    if isinstance(saved_model, Mapping) and isinstance(current_model, Mapping):
+        filled["model_config"] = _fill_later_settings(
+            saved_model, current_model, LATER_MODEL_SETTINGS
+        )
+    return filled
+
+
+def fingerprint_differences(saved: Mapping[str, Any], current: Mapping[str, Any]) -> list[str]:
+    """Describe each setting whose saved and current values differ.
+
+    A saved fingerprint that predates a setting in ``LATER_SETTINGS`` counts
+    as having its original value.
+    """
+
+    saved = _with_later_settings(saved, current)
     differences = []
     for key in sorted(set(saved) | set(current)):
         if saved.get(key, "<missing>") != current.get(key, "<missing>"):

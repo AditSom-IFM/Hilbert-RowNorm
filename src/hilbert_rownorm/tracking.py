@@ -7,6 +7,7 @@ import logging
 import os
 import sys
 import time
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Any, TextIO
 from uuid import uuid4
@@ -115,6 +116,7 @@ def optimizer_configuration(optimizers: list[Optimizer]) -> list[dict[str, Any]]
                 "betas",
                 "beta",
                 "bias_correction",
+                "center",
                 "eps",
                 "momentum",
                 "nesterov",
@@ -403,6 +405,7 @@ class Tracker:
         validation_loss: float | None = None,
         validation_hilbert: HilbertStepRms | None = None,
         validation_seconds: float | None = None,
+        validation_extra: Mapping[str, float] | None = None,
         checkpoint_path: Path | None = None,
         checkpoint_seconds: float | None = None,
         checkpoint_failed: bool = False,
@@ -465,6 +468,7 @@ class Tracker:
                 tokens=self.validation_tokens,
                 seconds=validation_seconds,
                 hilbert=validation_hilbert,
+                extra=validation_extra,
             )
             if validation_hilbert is not None:
                 self.last_validation_hilbert = validation_hilbert

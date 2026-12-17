@@ -130,7 +130,8 @@ recipe is inferred.
 ## Sweeps and Compositional Muon (beyond the paper)
 
 These overrides support experiments beyond the paper matrix. Any of them, and
-`--no-qk-norm` or `--tie-embeddings`, changes the recipe identifier family to `sweep`, so paper
+`--no-qk-norm`, `--tie-embeddings`, or any sigmoid-gate or sigmoid-head option
+below, changes the recipe identifier family to `sweep`, so paper
 identifiers always denote the exact paper configuration; the resolved values
 are recorded in `config.json` and W&B.
 
@@ -162,6 +163,44 @@ are recorded in `config.json` and W&B.
   `--tokens-per-parameter`, counts the shared matrix once; pass
   `--train-tokens N` in place of `--tokens-per-parameter` to train on exactly
   `N` tokens, for example the budget of an untied run.
+
+### Sigmoid gates and the sigmoid LM head
+
+Every option here is off by default; without them the model, optimizer
+groups, and checkpoints are unchanged, and earlier checkpoints still resume.
+
+- `--attn-gate` multiplies each attention output channel by
+  `sigmoid(W_gate x)` before the output projection, where `x` is the
+  normalized attention input that also feeds the queries, keys, and values
+  (elementwise and head-specific, as in Qiu et al., 2025, "Gated Attention").
+  It adds one `dim x dim` matrix per layer, which Muon trains by default.
+  Validation logs the mean gate value as `validation/attention_gate/mean`.
+- `--mlp-activation sigmoid` replaces SwiGLU's SiLU gate with a sigmoid
+  (GLU). Validation logs the mean gate value as `validation/mlp_gate/mean`.
+- `--sigmoid-head` adds a per-vocabulary logit bias and trains with
+  `sum_v softplus(z_v) - z_target` per token, the binary cross-entropy of
+  independent sigmoids against the one-hot target summed over the
+  vocabulary, so `train/loss` is that objective. `validation/loss` stays
+  the softmax cross-entropy of the same logits, so curves compare with
+  softmax-head runs; validation also logs `validation/sigmoid_head/bce_loss`
+  and `validation/sigmoid_head/total_mass` (the mean over tokens of
+  `sum_v sigmoid(z_v)`). `--sigmoid-head-bias-init calibrated` (default) sets
+  every bias entry to `-log(V - 1)`, so the total mass starts at one;
+  `zero` sets it to zero. The bias has its own `lm_head_bias` AdamW group
+  with no weight decay and the recipe's AdamW betas and epsilon;
+  `--head-bias-lr` sets its learning rate (default: the recipe's
+  input-embedding AdamW rate, or `4e-3` with `--tie-embeddings`). The head
+  diagnostics measure the LM-head matrix step only, not the bias step.
+- `--lm-head-rownorm-centering projected` (RowNorm head only) replaces the
+  update `RN(M)` with `P RN(P M)`, where `P` subtracts the mean row from
+  every row; the stored momentum stays uncentered.
+- `--gate-matrices attention|mlp` (Muon backbone only) moves the attention
+  gates (requires `--attn-gate`) or the MLP gate projections out of Muon into
+  their own `gate` group. `--gate-optimizer rownorm` (default) normalizes
+  each output row of the bias-corrected EMA, with the head RowNorm's
+  semantics and `--gate-momentum` as its EMA coefficient (default 0.95);
+  `--gate-optimizer adamw` uses the recipe's AdamW betas and the AdamW head's
+  epsilon. `--gate-lr` is required; `--gate-weight-decay` defaults to 0.
 
 ## Local diagnostics and numerical conventions
 
@@ -207,7 +246,8 @@ depends on: model weights, every optimizer's state, the training-data
 position, each rank's random-number state, the W&B run ID, and the elapsed
 training time. On CPU, a crashed and resumed run matches an uninterrupted
 run bit for bit; [`tests/test_resume.py`](tests/test_resume.py) checks this
-for each head and query/key optimizer, and for two ranks.
+for each head and query/key optimizer, for the gate optimizers and the
+sigmoid head, and for two ranks.
 
 - Files are written to a temporary name, synced, then renamed, so a crash
   never leaves a partial checkpoint under the final name. `--keep-checkpoints`

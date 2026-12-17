@@ -51,6 +51,122 @@ MUON_QK_SWEEP = [
     ],
 )
 def test_real_cpu_run_writes_three_curves_without_wandb(tmp_path, monkeypatch, head, extra):
+    config, output, records = run_tiny(tmp_path, monkeypatch, head, extra)
+    summary = json.loads((output / "summary.json").read_text())
+    assert summary["exit_code"] == 0
+    assert summary["final_update"] == 2
+    assert summary["final_validation_loss"] == records[-1]["validation/loss"]
+    metadata = json.loads((output / "config.json").read_text())
+    assert metadata["diameter_algorithm"] == "centered_cdist_v2"
+    assert metadata["precision_details"]["autocast"] is None
+    assert not (output / "wandb").exists()
+    roles = [group["role"] for group in metadata["optimizer_groups"]]
+    if "--tie-embeddings" in extra:
+        assert metadata["model_config"]["tie_embeddings"] is True
+        assert metadata["parameter_count"] == config.parameter_count - 31 * 16
+        assert roles == ["backbone", "lm_head"]
+        assert metadata["optimizer_recipe_id"] == "sweep:190m:muon:rownorm"
+    elif extra:
+        assert metadata["model_config"]["qk_norm"] is False
+        assert roles == ["backbone", "attention_qk", "input_embedding", "lm_head"]
+        assert metadata["optimizer_recipe_id"] == "sweep:190m:muon:rownorm"
+    else:
+        assert metadata["model_config"]["qk_norm"] is True
+        assert roles == ["backbone", "input_embedding", "lm_head"]
+        assert metadata["optimizer_recipe_id"] == f"paper:190m:muon:{head}"
+    # Optional-feature validation metrics appear only when their flags are set.
+    assert not [key for key in records[-1] if key.endswith(("_gate/mean", "/total_mass"))]
+
+
+# Each opt-in flag: (LM-head optimizer, flags, optimizer roles, extra validation keys).
+OPT_IN_FEATURES = {
+    "attention-gate": (
+        "rownorm",
+        ["--attn-gate"],
+        ["backbone", "input_embedding", "lm_head"],
+        ["validation/attention_gate/mean"],
+    ),
+    "sigmoid-mlp": (
+        "adamw",
+        ["--mlp-activation", "sigmoid"],
+        ["backbone", "input_embedding", "lm_head"],
+        ["validation/mlp_gate/mean"],
+    ),
+    "sigmoid-head-adamw": (
+        "adamw",
+        ["--sigmoid-head"],
+        ["backbone", "input_embedding", "lm_head", "lm_head_bias"],
+        ["validation/sigmoid_head/bce_loss", "validation/sigmoid_head/total_mass"],
+    ),
+    "sigmoid-head-rownorm-compositional": (
+        "rownorm",
+        [*COMPOSITIONAL_SWEEP, "--sigmoid-head", "--sigmoid-head-bias-init", "zero"],
+        ["backbone", "attention_qk", "input_embedding", "lm_head", "lm_head_bias"],
+        ["validation/sigmoid_head/bce_loss", "validation/sigmoid_head/total_mass"],
+    ),
+    "sigmoid-head-tied": (
+        "rownorm",
+        ["--sigmoid-head", "--tie-embeddings", "--head-bias-lr", "1e-3"],
+        ["backbone", "lm_head", "lm_head_bias"],
+        ["validation/sigmoid_head/bce_loss", "validation/sigmoid_head/total_mass"],
+    ),
+    "centered-rownorm": (
+        "rownorm",
+        ["--lm-head-rownorm-centering", "projected"],
+        ["backbone", "input_embedding", "lm_head"],
+        [],
+    ),
+    "attention-gate-rownorm-group": (
+        "rownorm",
+        ["--attn-gate", "--gate-matrices", "attention", "--gate-lr", "4e-3"],
+        ["backbone", "gate", "input_embedding", "lm_head"],
+        ["validation/attention_gate/mean"],
+    ),
+    "mlp-gate-adamw-group": (
+        "adamw",
+        [
+            "--mlp-activation",
+            "sigmoid",
+            *MUON_QK_SWEEP,
+            "--gate-matrices",
+            "mlp",
+            "--gate-optimizer",
+            "adamw",
+            "--gate-lr",
+            "3e-3",
+        ],
+        ["backbone", "attention_qk", "gate", "input_embedding", "lm_head"],
+        ["validation/mlp_gate/mean"],
+    ),
+}
+
+
+@pytest.mark.parametrize("feature", list(OPT_IN_FEATURES))
+def test_real_cpu_run_with_an_opt_in_feature(tmp_path, monkeypatch, feature):
+    head, extra, roles, validation_keys = OPT_IN_FEATURES[feature]
+    _, output, records = run_tiny(tmp_path, monkeypatch, head, extra)
+
+    metadata = json.loads((output / "config.json").read_text())
+    assert [group["role"] for group in metadata["optimizer_groups"]] == roles
+    assert metadata["optimizer_recipe_id"] == f"sweep:190m:muon:{head}"
+    assert json.loads((output / "summary.json").read_text())["exit_code"] == 0
+    for record in records:
+        assert math.isfinite(record["validation/loss"])
+        for key in validation_keys:
+            assert math.isfinite(record[key]) and record[key] > 0
+            if key.endswith("_gate/mean"):
+                assert record[key] < 1
+        for role in roles:
+            assert f"optimizer/lr_{role}" in record
+    # The scheduled learning rate starts at zero and then rises for every group.
+    for role in roles:
+        assert records[0][f"optimizer/lr_{role}"] == 0
+        assert records[1][f"optimizer/lr_{role}"] > 0
+
+
+def run_tiny(tmp_path, monkeypatch, head, extra):
+    """Run two real CPU updates of a tiny model and return its metrics records."""
+
     # Only shrink the architecture; retain the actual selected optimizer recipe.
     config = ModelConfig(dim=16, n_layers=1, head_dim=8, vocab_size=31, max_seq_len=8)
     monkeypatch.setattr(runner, "model_preset", lambda name: config)
@@ -133,25 +249,4 @@ def test_real_cpu_run_writes_three_curves_without_wandb(tmp_path, monkeypatch, h
     for key in ("diagnostics/lm_head_step/diameter_exact", "validation/hilbert_step/rms"):
         assert records[0][key] == 0
         assert records[1][key] > 0
-    summary = json.loads((output / "summary.json").read_text())
-    assert summary["exit_code"] == 0
-    assert summary["final_update"] == 2
-    assert summary["final_validation_loss"] == records[-1]["validation/loss"]
-    metadata = json.loads((output / "config.json").read_text())
-    assert metadata["diameter_algorithm"] == "centered_cdist_v2"
-    assert metadata["precision_details"]["autocast"] is None
-    assert not (output / "wandb").exists()
-    roles = [group["role"] for group in metadata["optimizer_groups"]]
-    if "--tie-embeddings" in extra:
-        assert metadata["model_config"]["tie_embeddings"] is True
-        assert metadata["parameter_count"] == config.parameter_count - 31 * 16
-        assert roles == ["backbone", "lm_head"]
-        assert metadata["optimizer_recipe_id"] == "sweep:190m:muon:rownorm"
-    elif extra:
-        assert metadata["model_config"]["qk_norm"] is False
-        assert roles == ["backbone", "attention_qk", "input_embedding", "lm_head"]
-        assert metadata["optimizer_recipe_id"] == "sweep:190m:muon:rownorm"
-    else:
-        assert metadata["model_config"]["qk_norm"] is True
-        assert roles == ["backbone", "input_embedding", "lm_head"]
-        assert metadata["optimizer_recipe_id"] == f"paper:190m:muon:{head}"
+    return config, output, records

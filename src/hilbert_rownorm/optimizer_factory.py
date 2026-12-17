@@ -10,7 +10,7 @@ from torch import nn
 from torch.optim import AdamW, Optimizer
 
 from .compositional_qk import CompositionalQK
-from .head_optimizers import HeadAdamW, RowNorm
+from .head_optimizers import HeadAdamW, MatrixRowNorm, RowNorm
 from .muon import Muon
 
 
@@ -24,10 +24,11 @@ def _name(name: str) -> str:
 
 
 def _split_parameters(model: nn.Module) -> tuple[tuple[nn.Parameter, ...], ...]:
-    """Return (hidden, input embedding, LM head) parameters.
+    """Return (hidden, input embedding, LM head, LM-head bias) parameters.
 
     With tied embeddings the shared matrix belongs to the LM head, and the
-    input-embedding role is empty.
+    input-embedding role is empty. The LM-head bias role is empty unless the
+    model has a sigmoid head.
     """
 
     try:
@@ -39,7 +40,13 @@ def _split_parameters(model: nn.Module) -> tuple[tuple[nn.Parameter, ...], ...]:
     tied = embedding is head and bool(
         getattr(getattr(model, "config", None), "tie_embeddings", False)
     )
-    groups = (hidden, () if tied else (embedding,), (head,))
+    head_bias = getattr(model, "lm_head_bias", None)
+    groups = (
+        hidden,
+        () if tied else (embedding,),
+        (head,),
+        () if head_bias is None else (head_bias,),
+    )
 
     trainable = tuple(parameter for parameter in model.parameters() if parameter.requires_grad)
     role_ids = [id(parameter) for group in groups for parameter in group]
@@ -69,6 +76,80 @@ def _take_qk_pairs(
         raise ValueError("query/key pairs must be distinct hidden matrices")
     remaining = tuple(parameter for parameter in hidden if id(parameter) not in qk_ids)
     return pairs, remaining  # type: ignore[return-value]
+
+
+def _take_gate_matrices(
+    model: nn.Module, hidden: Sequence[nn.Parameter], kind: str
+) -> tuple[tuple[nn.Parameter, ...], tuple[nn.Parameter, ...]]:
+    """Move every gate matrix of one kind out of the hidden (Muon) role."""
+
+    gate_matrices = getattr(model, "gate_matrices", None)
+    if not callable(gate_matrices):
+        raise TypeError("a separate gate optimizer requires model.gate_matrices()")
+    gates = tuple(gate_matrices(kind))
+    gate_ids = {id(parameter) for parameter in gates}
+    hidden_ids = {id(parameter) for parameter in hidden}
+    if not gates or len(gate_ids) != len(gates) or not gate_ids <= hidden_ids:
+        raise ValueError("gate matrices must be distinct hidden matrices")
+    remaining = tuple(parameter for parameter in hidden if id(parameter) not in gate_ids)
+    return gates, remaining
+
+
+def _gate_optimizer(params: Sequence[nn.Parameter], config: Mapping[str, Any]) -> Optimizer:
+    """Build the ``gate`` group: plain row normalization or AdamW."""
+
+    label = "Muon gate"
+    algorithm = config.get("algorithm")
+    if algorithm == "rownorm":
+        _require_keys(
+            config, {"matrices", "algorithm", "lr", "beta", "eps", "weight_decay"}, label
+        )
+        beta = _number(config, "beta", label)
+        if beta >= 1:
+            raise ValueError(f"{label}.beta must be in [0, 1)")
+        return MatrixRowNorm(
+            params,
+            lr=_number(config, "lr", label, positive=True),
+            beta=beta,
+            eps=_number(config, "eps", label, positive=True),
+            weight_decay=_number(config, "weight_decay", label),
+            role="gate",
+        )
+    if algorithm == "adamw":
+        _require_keys(
+            config, {"matrices", "algorithm", "lr", "betas", "eps", "weight_decay"}, label
+        )
+        values = {key: config[key] for key in ("lr", "eps", "weight_decay")}
+        return AdamW(
+            [_adamw_group("gate", params, values)],
+            betas=_betas(config["betas"], f"{label}.betas"),
+        )
+    raise ValueError(f"{label}.algorithm must be 'rownorm' or 'adamw'; got {algorithm!r}")
+
+
+def _head_bias_optimizers(
+    head_bias: Sequence[nn.Parameter], config: Mapping[str, Any]
+) -> list[Optimizer]:
+    """Build the sigmoid-head bias AdamW, or nothing for a softmax head."""
+
+    if bool(head_bias) != ("lm_head_bias" in config):
+        raise ValueError(
+            "the optimizer config must contain lm_head_bias exactly when the model "
+            "has a sigmoid-head bias"
+        )
+    if not head_bias:
+        return []
+    values = config["lm_head_bias"]
+    if not isinstance(values, Mapping):
+        raise ValueError("lm_head_bias must be a mapping")
+    _require_keys(values, {"lr", "betas", "eps", "weight_decay"}, "lm_head_bias")
+    group = {key: values[key] for key in ("lr", "eps", "weight_decay")}
+    return [
+        AdamW(
+            [_adamw_group("lm_head_bias", head_bias, group)],
+            betas=_betas(values["betas"], "lm_head_bias.betas"),
+        )
+    ]
 
 
 def _attention_qk_optimizer(
@@ -183,20 +264,25 @@ def _head_optimizer(
             weight_decay=_number(config, "weight_decay", label),
         )
     if algorithm == "rownorm":
+        required = {"algorithm", "lr", "beta", "eps", "weight_decay"}
         _require_keys(
             config,
-            {"algorithm", "lr", "beta", "eps", "weight_decay"},
+            required | ({"centering"} if "centering" in config else set()),
             label,
         )
         beta = _number(config, "beta", label)
         if beta >= 1:
             raise ValueError(f"{label}.beta must be in [0, 1)")
+        centering = config.get("centering", "none")
+        if centering not in ("none", "projected"):
+            raise ValueError(f"{label}.centering must be 'none' or 'projected'")
         return RowNorm(
             params,
             lr=_number(config, "lr", label, positive=True),
             beta=beta,
             eps=_number(config, "eps", label, positive=True),
             weight_decay=_number(config, "weight_decay", label),
+            center=centering == "projected",
         )
     raise ValueError(
         f"{label}.algorithm must be 'adamw' or 'rownorm'; "
@@ -209,13 +295,20 @@ def build_optimizers(
     optimizer_name: str,
     config: Mapping[str, Any],
 ) -> list[Optimizer]:
-    """Build the backbone, embedding, and LM-head optimizers for one recipe."""
+    """Build the backbone, embedding, and LM-head optimizers for one recipe.
+
+    Optional groups follow the recipe: Muon's ``attention_qk`` and ``gate``
+    optimizers come right after Muon, and a sigmoid head's ``lm_head_bias``
+    AdamW comes last.
+    """
 
     name = _name(optimizer_name)
-    hidden, embedding, head = _split_parameters(model)
+    hidden, embedding, head, head_bias = _split_parameters(model)
+    head_bias_optimizers = _head_bias_optimizers(head_bias, config)
+    bias_keys = {"lm_head_bias"} if head_bias else set()
 
     if name == "adamw":
-        _require_keys(config, {"betas", "groups"}, "AdamW config")
+        _require_keys(config, {"betas", "groups"} | bias_keys, "AdamW config")
         groups_config = config["groups"]
         if not isinstance(groups_config, Mapping):
             raise ValueError("AdamW groups must be a mapping")
@@ -235,18 +328,22 @@ def build_optimizers(
             _head_optimizer(head, groups_config["lm_head"], betas, "lm_head"),
         ]
     else:
-        muon_keys = {"backbone", "auxiliary_adamw"}
-        _require_keys(
-            config,
-            muon_keys | ({"attention_qk"} if "attention_qk" in config else set()),
-            "Muon config",
-        )
+        muon_keys = {"backbone", "auxiliary_adamw"} | bias_keys
+        optional_keys = {key for key in ("attention_qk", "gate") if key in config}
+        _require_keys(config, muon_keys | optional_keys, "Muon config")
         attention_optimizers: list[Optimizer] = []
         if "attention_qk" in config:
             pairs, hidden = _take_qk_pairs(model, hidden)
             attention_optimizers.append(
                 _attention_qk_optimizer(model, pairs, config["attention_qk"])
             )
+        gate_optimizers: list[Optimizer] = []
+        if "gate" in config:
+            gate_config = config["gate"]
+            if not isinstance(gate_config, Mapping):
+                raise ValueError("Muon gate must be a mapping")
+            gates, hidden = _take_gate_matrices(model, hidden, gate_config.get("matrices"))
+            gate_optimizers.append(_gate_optimizer(gates, gate_config))
         backbone = config["backbone"]
         auxiliary = config["auxiliary_adamw"]
         if not isinstance(backbone, Mapping) or not isinstance(auxiliary, Mapping):
@@ -298,6 +395,7 @@ def build_optimizers(
         optimizers = [
             muon,
             *attention_optimizers,
+            *gate_optimizers,
             *embedding_optimizers,
             _head_optimizer(
                 head,
@@ -306,7 +404,7 @@ def build_optimizers(
                 "auxiliary_adamw.lm_head",
             ),
         ]
-    return optimizers
+    return optimizers + head_bias_optimizers
 
 
 def set_lr_scale(optimizers: Sequence[Optimizer], scale: float) -> None:

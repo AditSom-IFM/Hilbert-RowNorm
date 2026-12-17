@@ -58,13 +58,21 @@ class HeadAdamW(AdamW):
         return (-float(group["lr"]) * update).detach()
 
 
-class RowNorm(Optimizer):
-    """Row-normalized EMA with decoupled LM-head weight decay.
+class MatrixRowNorm(Optimizer):
+    """Row-normalized EMA with decoupled weight decay for one or more matrices.
 
     For gradient ``G`` and stored momentum ``M``, each step computes
-    ``M = beta * M + (1 - beta) * G`` and normalizes the bias-corrected
-    moment ``M / (1 - beta**step)``. It then applies
-    ``W = (1 - lr * weight_decay) * W - lr * normalized_M``.
+    ``M = beta * M + (1 - beta) * G`` and normalizes each row of the
+    bias-corrected moment ``M_hat = M / (1 - beta**step)``. It then applies
+    ``W = (1 - lr * weight_decay) * W - lr * update``. Rows are the output
+    dimension of an ``nn.Linear`` (out, in) weight.
+
+    Without centering, ``update = RN(M_hat)``. With ``center=True``,
+    ``update = P RN(P M_hat)``, where ``P`` subtracts the mean row (the mean
+    over the first dimension) from every row. The stored momentum stays
+    uncentered, so the optimizer state has the same layout either way.
+
+    ``role`` names the parameter group in logs, schedules, and checkpoints.
     """
 
     def __init__(
@@ -75,6 +83,8 @@ class RowNorm(Optimizer):
         beta: float,
         eps: float,
         weight_decay: float,
+        role: str,
+        center: bool = False,
     ) -> None:
         values = (lr, beta, eps, weight_decay)
         if any(not math.isfinite(value) for value in values):
@@ -83,19 +93,29 @@ class RowNorm(Optimizer):
             raise ValueError(
                 "RowNorm requires lr >= 0, beta in [0, 1), eps > 0, and weight_decay >= 0"
             )
+        if not isinstance(center, bool):
+            raise TypeError("RowNorm center must be a bool")
         parameters = tuple(params)
-        if len(parameters) != 1 or parameters[0].ndim != 2:
-            raise ValueError("RowNorm must own exactly one LM-head matrix")
+        self._check_matrices(parameters)
         defaults = {
             "lr": float(lr),
             "base_lr": float(lr),
-            "role": "lm_head",
+            "role": role,
             "beta": float(beta),
             "eps": float(eps),
             "weight_decay": float(weight_decay),
             "bias_correction": True,
         }
+        if center:
+            # Recorded only when enabled, so uncentered groups and their
+            # checkpoints keep their original keys.
+            defaults["center"] = True
         super().__init__(parameters, defaults)
+
+    @staticmethod
+    def _check_matrices(parameters: tuple[Tensor, ...]) -> None:
+        if not parameters or any(parameter.ndim != 2 for parameter in parameters):
+            raise ValueError("RowNorm must own one or more two-dimensional matrices")
 
     @staticmethod
     def _normalize_rows(buffer: Tensor, eps: float) -> Tensor:
@@ -117,11 +137,20 @@ class RowNorm(Optimizer):
         beta: float,
         step: int,
         eps: float,
+        center: bool = False,
     ) -> Tensor:
         correction = cls._bias_correction_factor(beta, step)
-        # This is algebraically identical to normalizing buffer / correction,
-        # but avoids materializing another full LM-head-sized tensor.
-        return cls._normalize_rows(buffer, eps * correction)
+        if not center:
+            # This is algebraically identical to normalizing buffer / correction,
+            # but avoids materializing another full LM-head-sized tensor.
+            return cls._normalize_rows(buffer, eps * correction)
+        # P RN(P M_hat): P is linear, so P M_hat = (P M) / correction, and the
+        # correction folds into eps as above. One matrix-sized temporary is
+        # allocated, as in the uncentered path; the rest happens in place.
+        update = buffer - buffer.mean(dim=0, keepdim=True)
+        norms = torch.linalg.vector_norm(update, dim=1, keepdim=True)
+        update.div_(norms.add_(eps * correction))
+        return update.sub_(update.mean(dim=0, keepdim=True))
 
     @torch.no_grad()
     def step(self, closure: Any = None) -> Tensor | None:
@@ -133,6 +162,7 @@ class RowNorm(Optimizer):
             beta = float(group["beta"])
             learning_rate = float(group["lr"])
             weight_decay = float(group["weight_decay"])
+            center = bool(group.get("center", False))
             for parameter in group["params"]:
                 if parameter.grad is None:
                     continue
@@ -155,10 +185,46 @@ class RowNorm(Optimizer):
                     beta=beta,
                     step=int(state["step"]),
                     eps=float(group["eps"]),
+                    center=center,
                 )
                 parameter.mul_(1.0 - learning_rate * weight_decay)
                 parameter.add_(update, alpha=-learning_rate)
         return loss
+
+
+class RowNorm(MatrixRowNorm):
+    """Row-normalized EMA with decoupled LM-head weight decay.
+
+    The LM-head specialization of ``MatrixRowNorm``: it owns exactly one
+    matrix under the ``lm_head`` role and can reconstruct its latest step for
+    the head diagnostics. ``center=True`` selects the projected-centered
+    update ``P RN(P M_hat)``.
+    """
+
+    def __init__(
+        self,
+        params: Iterable[Tensor],
+        *,
+        lr: float,
+        beta: float,
+        eps: float,
+        weight_decay: float,
+        center: bool = False,
+    ) -> None:
+        super().__init__(
+            params,
+            lr=lr,
+            beta=beta,
+            eps=eps,
+            weight_decay=weight_decay,
+            role="lm_head",
+            center=center,
+        )
+
+    @staticmethod
+    def _check_matrices(parameters: tuple[Tensor, ...]) -> None:
+        if len(parameters) != 1 or parameters[0].ndim != 2:
+            raise ValueError("RowNorm must own exactly one LM-head matrix")
 
     @torch.no_grad()
     def lm_head_step(self) -> Tensor:
@@ -181,5 +247,6 @@ class RowNorm(Optimizer):
             beta=float(group["beta"]),
             step=step,
             eps=float(group["eps"]),
+            center=bool(group.get("center", False)),
         )
         return (-float(group["lr"]) * update).detach()

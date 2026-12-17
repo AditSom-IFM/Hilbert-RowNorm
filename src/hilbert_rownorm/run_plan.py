@@ -113,6 +113,41 @@ def validate_arguments(args: argparse.Namespace, world_size: int) -> None:
         # that Compositional Muon's partner whitening uses to size the step.
         if not getattr(args, "no_qk_norm", False):
             raise ValueError("--attention-qk-optimizer compositional requires --no-qk-norm")
+    _validate_head_and_gate_options(args)
+
+
+def _validate_head_and_gate_options(args: argparse.Namespace) -> None:
+    """Check the opt-in sigmoid-head, RowNorm-centering, and gate-optimizer flags."""
+
+    sigmoid_head = getattr(args, "sigmoid_head", False)
+    _check_override(args, "head_bias_lr", "--head-bias-lr", positive=True)
+    if getattr(args, "head_bias_lr", None) is not None and not sigmoid_head:
+        raise ValueError("--head-bias-lr requires --sigmoid-head")
+    if getattr(args, "sigmoid_head_bias_init", "calibrated") != "calibrated" and not sigmoid_head:
+        raise ValueError("--sigmoid-head-bias-init requires --sigmoid-head")
+    if getattr(args, "lm_head_rownorm_centering", "none") != "none" and (
+        getattr(args, "lm_head_optimizer", None) != "rownorm"
+    ):
+        raise ValueError("--lm-head-rownorm-centering requires --lm-head-optimizer rownorm")
+    _check_override(args, "gate_lr", "--gate-lr", positive=True)
+    _check_override(args, "gate_weight_decay", "--gate-weight-decay")
+    _check_override(args, "gate_momentum", "--gate-momentum", below_one=True)
+    gate_matrices = getattr(args, "gate_matrices", None)
+    gate_options = ("gate_optimizer", "gate_lr", "gate_weight_decay", "gate_momentum")
+    if gate_matrices is None:
+        if any(getattr(args, name, None) is not None for name in gate_options):
+            raise ValueError("--gate-* options require --gate-matrices")
+        return
+    if getattr(args, "optimizer", None) != "muon":
+        raise ValueError("--gate-matrices requires --optimizer muon")
+    if gate_matrices == "attention" and not getattr(args, "attn_gate", False):
+        raise ValueError("--gate-matrices attention requires --attn-gate")
+    if getattr(args, "gate_lr", None) is None:
+        raise ValueError("--gate-matrices requires --gate-lr")
+    if getattr(args, "gate_momentum", None) is not None and (
+        getattr(args, "gate_optimizer", None) == "adamw"
+    ):
+        raise ValueError("--gate-momentum applies only to --gate-optimizer rownorm")
 
 
 def build_run_plan(
